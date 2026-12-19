@@ -1,6 +1,6 @@
 'use strict';
 /*
- * MyLovely - server backend v0.3.0
+ * MyLovely - server backend v0.3.1
  * Aplikasi lokasi pasangan yang ringan: dua orang saling terhubung
  * memakai kode pasangan 6 karakter, lalu saling melihat lokasi dan
  * riwayat perjalanan. Endpoint grup lama (v0.1/v0.2) masih dipertahankan
@@ -24,7 +24,7 @@ const MAX_AVATAR_BYTES = 150 * 1024; // ukuran foto profil setelah decode
 const HISTORY_RETENTION_MS = 30 * 24 * 3600_000; // riwayat disimpan 30 hari
 const HISTORY_MAX_POINTS = 5000; // batas titik riwayat per pengguna
 const TZ_OFFSET_MS = 7 * 3600_000; // Asia/Jakarta (WIB, UTC+7) untuk batas hari
-const VERSION = '0.3.0';
+const VERSION = '0.3.1';
 // Alfabet kode pasangan/undangan: tanpa huruf yang membingungkan
 // (0/O, 1/I/L) biar gampang dibacakan dan diketik ulang.
 const CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
@@ -322,7 +322,9 @@ function appendHistory(user, point) {
   }
   user.history.push({
     lat: point.lat, lng: point.lng,
-    accuracy: point.accuracy, battery: point.battery, timestamp: ts,
+    accuracy: point.accuracy, battery: point.battery,
+    speed: point.speed ?? null, bearing: point.bearing ?? null,
+    timestamp: ts,
   });
   const cutoff = Date.now() - HISTORY_RETENTION_MS;
   user.history = user.history.filter((pt) => pt.timestamp >= cutoff);
@@ -357,6 +359,32 @@ function historyForDate(user, dateStr) {
     .sort((a, b) => a.timestamp - b.timestamp);
 }
 
+// Berapa lama pengguna berada di lokasi terakhirnya: telusuri titik
+// riwayat mundur dari yang terbaru selama masih dalam radius ~100 m
+// dari lokasi terakhir; titik tertua dalam gugus itu = sejak kapan
+// dia di situ. Resolusi mengikuti penipisan riwayat (~5 menit).
+function stayInfo(user) {
+  if (!user.location || !Array.isArray(user.history) || user.history.length === 0) {
+    return null;
+  }
+  const { lat, lng } = user.location;
+  let stayedSince = user.location.timestamp || Date.now();
+  for (let i = user.history.length - 1; i >= 0; i--) {
+    const pt = user.history[i];
+    if (haversineMeters(lat, lng, pt.lat, pt.lng) > 100) break;
+    if (pt.timestamp < stayedSince) stayedSince = pt.timestamp;
+  }
+  const stayedMinutes = Math.max(0, Math.floor((Date.now() - stayedSince) / 60_000));
+  return { stayedSince, stayedMinutes };
+}
+
+// Lokasi + keterangan lama singgah, untuk dikirim ke pasangan/sendiri.
+function locationView(user) {
+  if (!user.location) return null;
+  const stay = stayInfo(user);
+  return stay ? { ...user.location, ...stay } : { ...user.location };
+}
+
 function memberView(user) {
   // Lokasi hanya ditampilkan kalau pengguna sedang berbagi.
   return {
@@ -365,7 +393,7 @@ function memberView(user) {
     displayName: user.displayName || user.username,
     avatar: user.avatar || null,
     sharing: user.sharing,
-    location: user.sharing && user.location ? user.location : null,
+    location: user.sharing ? locationView(user) : null,
   };
 }
 
@@ -605,7 +633,7 @@ function handleLeaveGroup(req, res, user, groupId) {
 
 async function handlePostLocation(req, res, user) {
   const body = await readBody(req);
-  const { lat, lng, accuracy, battery, timestamp } = body;
+  const { lat, lng, accuracy, battery, speed, bearing, timestamp } = body;
   if (!isNumberIn(lat, -90, 90)) return fail(res, 400, 'Latitude harus angka -90 sampai 90');
   if (!isNumberIn(lng, -180, 180)) return fail(res, 400, 'Longitude harus angka -180 sampai 180');
   if (accuracy !== undefined && !isNumberIn(accuracy, 0, 100_000)) {
@@ -613,6 +641,12 @@ async function handlePostLocation(req, res, user) {
   }
   if (battery !== undefined && !isNumberIn(battery, 0, 100)) {
     return fail(res, 400, 'Battery harus 0-100');
+  }
+  if (speed !== undefined && speed !== null && !isNumberIn(speed, 0, 300)) {
+    return fail(res, 400, 'Kecepatan harus 0-300 km/jam');
+  }
+  if (bearing !== undefined && bearing !== null && !isNumberIn(bearing, 0, 360)) {
+    return fail(res, 400, 'Arah (bearing) harus 0-360 derajat');
   }
   if (timestamp !== undefined && !isNumberIn(timestamp, 0, Date.now() + 24 * 3600_000)) {
     return fail(res, 400, 'Timestamp tidak valid');
@@ -622,13 +656,16 @@ async function handlePostLocation(req, res, user) {
     lng,
     accuracy: accuracy ?? null,
     battery: battery ?? null,
+    // Kecepatan km/jam dari GPS HP (null untuk aplikasi lama).
+    speed: speed == null ? null : Math.round(speed * 10) / 10,
+    bearing: bearing == null ? null : Math.round(bearing),
     // timestamp = waktu GPS di HP, updatedAt = waktu server menerima.
     timestamp: timestamp ?? Date.now(),
     updatedAt: Date.now(),
   };
   appendHistory(user, user.location);
   saveDb();
-  return sendJson(res, 200, { ok: true, sharing: user.sharing, location: user.location });
+  return sendJson(res, 200, { ok: true, sharing: user.sharing, location: locationView(user) });
 }
 
 async function handleSharing(req, res, user) {
@@ -732,7 +769,7 @@ const server = http.createServer(async (req, res) => {
 
     if (method === 'GET' && pathname === '/me') {
       return sendJson(res, 200, {
-        user: { ...publicUser(user), location: user.location || null },
+        user: { ...publicUser(user), location: locationView(user) },
         myCode: user.partnerCode,
         partnerCode: user.partnerCode,
         partner: partnerSummary(user),

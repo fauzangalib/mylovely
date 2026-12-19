@@ -59,7 +59,7 @@ Cek server hidup:
 
 ```bash
 curl http://localhost:3000/
-# {"ok":true,"app":"MyLovely","version":"0.3.0"}
+# {"ok":true,"app":"MyLovely","version":"0.3.1"}
 ```
 
 ## API
@@ -82,7 +82,7 @@ Indonesia di field `error`.
 | POST   | `/partner/disconnect`        | Putuskan hubungan pasangan (kedua sisi). Aman dipanggil walau belum berpasangan |
 | POST   | `/partner/code/regenerate`   | Buat kode pasangan baru -> `{myCode}`. Hubungan yang ada tidak terpengaruh |
 | GET    | `/partner/history?date=YYYY-MM-DD` | Riwayat perjalanan pasangan pada tanggal itu (hari Asia/Jakarta/WIB). `404` kalau belum berpasangan; kosong kalau pasangan mematikan berbagi |
-| POST   | `/location`                  | Kirim lokasi `{lat, lng, accuracy?, battery?, timestamp?}` |
+| POST   | `/location`                  | Kirim lokasi `{lat, lng, accuracy?, battery?, speed?, bearing?, timestamp?}` — `speed` kecepatan km/jam 0–300, `bearing` arah 0–360° (v0.3.1; aplikasi lama tanpa field ini tetap jalan, tersimpan `null`) |
 | POST   | `/sharing`                   | Nyalakan/matikan berbagi `{enabled: true/false}`  |
 | POST   | `/profile`                   | Ubah profil `{displayName?, avatar?}` (avatar: data URI/base64 JPEG/PNG/WebP maks 150 KB; `null` = hapus foto) |
 | GET    | `/history?date=YYYY-MM-DD`   | Riwayat perjalanan saya pada tanggal itu (hari Asia/Jakarta/WIB) |
@@ -95,6 +95,17 @@ Objek `user` (dari `/register`, `/login`, `/me`, `/profile`) berisi
 Catatan privasi: kalau `sharing` mati, lokasi pengguna disembunyikan
 dari pasangannya (dikirim sebagai `null`), walaupun HP-nya masih
 mengirim update; riwayatnya juga disembunyikan dari pasangan.
+
+Kecepatan (v0.3.1): `speed` (km/jam) dan `bearing` (derajat) dari
+GPS HP disimpan di lokasi terakhir dan tiap titik riwayat, lalu
+ikut terkirim di `/me`, `/partner`, dan riwayat. Nilai di luar
+0–300 km/jam / 0–360° ditolak `400`.
+
+Lama singgah (v0.3.1): lokasi di `/me` dan `/partner` juga berisi
+`stayedSince` + `stayedMinutes` — dihitung dari riwayat dengan
+menelusuri titik mundur selama masih dalam radius ~100 m dari
+lokasi terakhir. Resolusinya mengikuti penipisan riwayat
+(~5 menit), jadi sifatnya perkiraan.
 
 Riwayat perjalanan: setiap `POST /location` dicatat dengan penipisan
 (thinning) — titik yang <50 m dari titik terakhir dan <5 menit sejak
@@ -167,7 +178,7 @@ aplikasi harus dengar di `0.0.0.0:$PORT` (server ini sudah begitu)
 dan HTTPS disediakan Altare di edge. `PORT` terisi otomatis,
 `DATA_FILE` boleh dibiarkan default.
 
-### Update ke v0.3.0
+### Update ke v0.3.1
 
 1. Ekstrak `mylovely-server.zip`, lalu upload **isi** folder
    `mylovely-server/` (`server.js`, `package.json`, `README.md`,
@@ -181,10 +192,10 @@ dan HTTPS disediakan Altare di edge. `PORT` terisi otomatis,
 
    ```bash
    curl https://mylovely.go.altare.global/
-   # {"ok":true,"app":"MyLovely","version":"0.3.0"}
+   # {"ok":true,"app":"MyLovely","version":"0.3.1"}
    ```
 
-   Kalau `version` masih `0.2.0`, deploy belum selesai atau file
+   Kalau `version` masih `0.3.0`, deploy belum selesai atau file
    lama belum tertimpa — periksa lagi langkah 1-2.
 4. Akun lama tidak perlu daftar ulang: kode pasangan dibuat otomatis
    saat server start / login / membuka `/me`. Buka aplikasi, login,
