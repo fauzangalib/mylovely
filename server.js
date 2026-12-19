@@ -1,7 +1,10 @@
 'use strict';
 /*
- * MyLovely - server backend MVP
- * Aplikasi lokasi teman yang ringan: lihat lokasi teman segrup di peta.
+ * MyLovely - server backend v0.3.0
+ * Aplikasi lokasi pasangan yang ringan: dua orang saling terhubung
+ * memakai kode pasangan 6 karakter, lalu saling melihat lokasi dan
+ * riwayat perjalanan. Endpoint grup lama (v0.1/v0.2) masih dipertahankan
+ * supaya data lama tidak rusak, tapi aplikasi tidak lagi memakainya.
  *
  * Zero dependencies: hanya modul bawaan Node.js (http, crypto, fs).
  * Dengarkan 0.0.0.0:$PORT (Altare App Hosting mengisi PORT otomatis).
@@ -21,6 +24,11 @@ const MAX_AVATAR_BYTES = 150 * 1024; // ukuran foto profil setelah decode
 const HISTORY_RETENTION_MS = 30 * 24 * 3600_000; // riwayat disimpan 30 hari
 const HISTORY_MAX_POINTS = 5000; // batas titik riwayat per pengguna
 const TZ_OFFSET_MS = 7 * 3600_000; // Asia/Jakarta (WIB, UTC+7) untuk batas hari
+const VERSION = '0.3.0';
+// Alfabet kode pasangan/undangan: tanpa huruf yang membingungkan
+// (0/O, 1/I/L) biar gampang dibacakan dan diketik ulang.
+const CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+const PARTNER_CODE_RE = /^[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{6}$/;
 
 // ---------- Penyimpanan (JSON file, atomic write) ----------
 let db = { users: {}, tokens: {}, groups: {} };
@@ -29,9 +37,21 @@ function loadDb() {
   try {
     const raw = fs.readFileSync(DATA_FILE, 'utf8');
     const parsed = JSON.parse(raw);
-    if (parsed && parsed.users && parsed.tokens && parsed.groups) db = parsed;
+    if (parsed && typeof parsed === 'object') {
+      db = {
+        users: parsed.users || {},
+        tokens: parsed.tokens || {},
+        groups: parsed.groups || {},
+      };
+    }
   } catch (err) {
     if (err.code !== 'ENOENT') console.error('Gagal membaca data, mulai kosong:', err.message);
+  }
+  // Migrasi data lama (v0.1/v0.2): pengguna yang belum punya
+  // partnerCode/partnerId diberi kode pasangan unik saat startup,
+  // jadi data.json lama tetap bisa dipakai tanpa diubah manual.
+  if (migrateUsers()) {
+    try { saveDb(); } catch (err) { console.error('Gagal menyimpan hasil migrasi:', err.message); }
   }
 }
 
@@ -154,20 +174,103 @@ function findUserByUsername(username) {
 }
 
 function makeInviteCode() {
-  // Tanpa huruf yang membingungkan (0/O, 1/I/L) biar gampang dibacakan.
-  const alphabet = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
   let code = '';
-  for (let i = 0; i < 6; i += 1) code += alphabet[crypto.randomInt(alphabet.length)];
+  for (let i = 0; i < 6; i += 1) code += CODE_ALPHABET[crypto.randomInt(CODE_ALPHABET.length)];
   return code;
 }
 
+// ---------- Pasangan (partner pairing, v0.3.0) ----------
+// Setiap pengguna punya partnerCode unik 6 karakter. Pasangan
+// memasukkan kode itu lewat POST /partner/connect dan keduanya
+// terhubung dua arah (partnerId saling menunjuk). Satu pengguna
+// hanya bisa punya satu pasangan dalam satu waktu.
+function makeUniquePartnerCode(excludeUserId) {
+  let code = makeInviteCode();
+  while (Object.values(db.users).some(
+    (u) => u.id !== excludeUserId && u.partnerCode === code,
+  )) code = makeInviteCode();
+  return code;
+}
+
+// Pastikan pengguna punya partnerCode valid+unik dan partnerId
+// (null kalau belum berpasangan). Dipanggil saat startup (migrasi
+// data lama), login, dan setiap request terautentikasi, jadi akun
+// lama otomatis dapat kode tanpa perlu daftar ulang.
+// Mengembalikan true kalau ada yang diubah (perlu saveDb).
+function ensurePartnerFields(user) {
+  let changed = false;
+  if (user.partnerId === undefined) { user.partnerId = null; changed = true; }
+  const codeValid = typeof user.partnerCode === 'string'
+    && PARTNER_CODE_RE.test(user.partnerCode);
+  const codeTaken = codeValid && Object.values(db.users).some(
+    (u) => u.id !== user.id && u.partnerCode === user.partnerCode,
+  );
+  if (!codeValid || codeTaken) {
+    user.partnerCode = makeUniquePartnerCode(user.id);
+    changed = true;
+  }
+  return changed;
+}
+
+// Migrasi semua pengguna lama + perbaiki hubungan pasangan yang
+// tidak konsisten (partnerId menunjuk pengguna yang sudah tidak ada,
+// atau hanya satu arah). Mengembalikan true kalau ada perubahan.
+function migrateUsers() {
+  let changed = false;
+  for (const user of Object.values(db.users)) {
+    if (user.displayName === undefined) { user.displayName = user.username; changed = true; }
+    if (user.avatar === undefined) { user.avatar = null; changed = true; }
+    if (user.sharing === undefined) { user.sharing = true; changed = true; }
+    if (user.location === undefined) { user.location = null; changed = true; }
+    if (!Array.isArray(user.history)) { user.history = []; changed = true; }
+    if (ensurePartnerFields(user)) changed = true;
+  }
+  for (const user of Object.values(db.users)) {
+    if (!user.partnerId) continue;
+    const partner = db.users[user.partnerId];
+    if (!partner || partner.id === user.id) {
+      user.partnerId = null;
+      changed = true;
+    } else if (!partner.partnerId) {
+      // Hubungan satu arah (mis. data rusak): lengkapi arah sebaliknya.
+      partner.partnerId = user.id;
+      changed = true;
+    } else if (partner.partnerId !== user.id) {
+      // Pasangan sudah terhubung ke orang lain: putuskan sisi ini.
+      user.partnerId = null;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+function getPartner(user) {
+  if (!user.partnerId) return null;
+  return db.users[user.partnerId] || null;
+}
+
+function partnerSummary(user) {
+  const partner = getPartner(user);
+  if (!partner) return null;
+  return {
+    id: partner.id,
+    username: partner.username,
+    displayName: partner.displayName || partner.username,
+  };
+}
+
 function publicUser(user) {
+  ensurePartnerFields(user);
   return {
     id: user.id,
     username: user.username,
     displayName: user.displayName || user.username,
     avatar: user.avatar || null,
     sharing: user.sharing,
+    partnerCode: user.partnerCode,
+    myCode: user.partnerCode,
+    partnerId: user.partnerId || null,
+    partner: partnerSummary(user),
   };
 }
 
@@ -266,6 +369,12 @@ function memberView(user) {
   };
 }
 
+// Tampilan pasangan: sama seperti anggota grup (lokasi null kalau
+// pasangan sedang mematikan berbagi lokasi).
+function partnerView(user) {
+  return memberView(user);
+}
+
 function groupView(group) {
   return {
     id: group.id,
@@ -303,12 +412,16 @@ async function handleRegister(req, res) {
     sharing: true,
     location: null,
     history: [],
+    partnerCode: makeUniquePartnerCode(null),
+    partnerId: null,
     createdAt: Date.now(),
   };
   db.users[user.id] = user;
   const token = issueToken(user.id);
   saveDb();
-  return sendJson(res, 201, { token, user: publicUser(user) });
+  return sendJson(res, 201, {
+    token, myCode: user.partnerCode, partnerCode: user.partnerCode, user: publicUser(user),
+  });
 }
 
 async function handleLogin(req, res) {
@@ -322,9 +435,101 @@ async function handleLogin(req, res) {
   if (!user || !verifyPassword(password, user.passwordHash)) {
     return fail(res, 401, 'Username atau password salah');
   }
+  // Akun lama yang belum punya kode pasangan diberi kode di sini.
+  ensurePartnerFields(user);
   const token = issueToken(user.id);
   saveDb();
-  return sendJson(res, 200, { token, user: publicUser(user) });
+  return sendJson(res, 200, {
+    token, myCode: user.partnerCode, partnerCode: user.partnerCode, user: publicUser(user),
+  });
+}
+
+// ---------- Handler pasangan ----------
+async function handlePartnerConnect(req, res, user) {
+  const { code } = await readBody(req);
+  if (typeof code !== 'string' || !PARTNER_CODE_RE.test(code.trim().toUpperCase())) {
+    return fail(res, 400, 'Kode pasangan harus 6 karakter (huruf/angka, tanpa 0, O, 1, I, L)');
+  }
+  const normalized = code.trim().toUpperCase();
+  const target = Object.values(db.users).find((u) => u.partnerCode === normalized);
+  if (!target) return fail(res, 404, 'Kode pasangan tidak ditemukan, periksa lagi kodenya');
+  if (target.id === user.id) {
+    return fail(res, 400, 'Itu kodemu sendiri, minta kode pasanganmu');
+  }
+  if (getPartner(user)) {
+    return fail(res, 409, 'Kamu sudah terhubung dengan pasangan, putuskan dulu kalau mau ganti');
+  }
+  if (getPartner(target)) {
+    return fail(res, 409, 'Kode itu milik pengguna yang sudah terhubung dengan orang lain');
+  }
+  // Hubungkan dua arah sekaligus.
+  user.partnerId = target.id;
+  target.partnerId = user.id;
+  saveDb();
+  return sendJson(res, 200, {
+    ok: true,
+    message: 'Berhasil terhubung dengan pasangan',
+    myCode: user.partnerCode,
+    partnerCode: user.partnerCode,
+    partner: partnerView(target),
+  });
+}
+
+function handleGetPartner(req, res, user) {
+  const partner = getPartner(user);
+  return sendJson(res, 200, {
+    partner: partner ? partnerView(partner) : null,
+    myCode: user.partnerCode,
+    partnerCode: user.partnerCode,
+  });
+}
+
+function handlePartnerDisconnect(req, res, user) {
+  const partner = getPartner(user);
+  if (partner && partner.partnerId === user.id) partner.partnerId = null;
+  user.partnerId = null;
+  saveDb();
+  return sendJson(res, 200, {
+    ok: true,
+    message: partner ? 'Hubungan dengan pasangan diputuskan' : 'Kamu memang belum terhubung dengan pasangan',
+    partner: null,
+    myCode: user.partnerCode,
+    partnerCode: user.partnerCode,
+  });
+}
+
+function handlePartnerCodeRegenerate(req, res, user) {
+  // Ganti kode sendiri saja; hubungan pasangan yang sudah ada tidak
+  // terpengaruh. Boleh dilakukan walau sedang berpasangan.
+  let code = makeUniquePartnerCode(user.id);
+  while (code === user.partnerCode) code = makeUniquePartnerCode(user.id);
+  user.partnerCode = code;
+  saveDb();
+  return sendJson(res, 200, {
+    ok: true,
+    message: 'Kode pasangan baru dibuat, kode lama tidak berlaku lagi',
+    myCode: user.partnerCode,
+    partnerCode: user.partnerCode,
+    partner: partnerSummary(user),
+  });
+}
+
+function handlePartnerHistory(req, res, user, url) {
+  const partner = getPartner(user);
+  if (!partner) return fail(res, 404, 'Kamu belum terhubung dengan pasangan');
+  const date = url.searchParams.get('date') || todayWib();
+  const points = historyForDate(partner, date);
+  if (points === null) return fail(res, 400, 'Tanggal harus format YYYY-MM-DD');
+  // Hormati sharing mati: riwayat pasangan disembunyikan (sama
+  // seperti riwayat anggota grup di versi sebelumnya).
+  return sendJson(res, 200, {
+    date,
+    userId: partner.id,
+    username: partner.username,
+    displayName: partner.displayName || partner.username,
+    sharing: partner.sharing,
+    points: partner.sharing ? points : [],
+  });
 }
 
 async function handleCreateGroup(req, res, user) {
@@ -514,7 +719,7 @@ const server = http.createServer(async (req, res) => {
 
     // Endpoint publik
     if (method === 'GET' && pathname === '/') {
-      return sendJson(res, 200, { ok: true, app: 'MyLovely', version: '0.2.0' });
+      return sendJson(res, 200, { ok: true, app: 'MyLovely', version: VERSION });
     }
     if (method === 'POST' && pathname === '/register') return await handleRegister(req, res);
     if (method === 'POST' && pathname === '/login') return await handleLogin(req, res);
@@ -522,9 +727,29 @@ const server = http.createServer(async (req, res) => {
     // Semua endpoint di bawah butuh login (Bearer token)
     const user = userFromRequest(req);
     if (!user) return fail(res, 401, 'Silakan login dulu');
+    // Akun lama otomatis dapat kode pasangan pada request pertama.
+    if (ensurePartnerFields(user)) saveDb();
 
     if (method === 'GET' && pathname === '/me') {
-      return sendJson(res, 200, { user: { ...publicUser(user), location: user.location } });
+      return sendJson(res, 200, {
+        user: { ...publicUser(user), location: user.location || null },
+        myCode: user.partnerCode,
+        partnerCode: user.partnerCode,
+        partner: partnerSummary(user),
+      });
+    }
+    if (method === 'GET' && pathname === '/partner') return handleGetPartner(req, res, user);
+    if (method === 'POST' && pathname === '/partner/connect') {
+      return await handlePartnerConnect(req, res, user);
+    }
+    if (method === 'POST' && pathname === '/partner/disconnect') {
+      return handlePartnerDisconnect(req, res, user);
+    }
+    if (method === 'POST' && pathname === '/partner/code/regenerate') {
+      return handlePartnerCodeRegenerate(req, res, user);
+    }
+    if (method === 'GET' && pathname === '/partner/history') {
+      return handlePartnerHistory(req, res, user, url);
     }
     if (method === 'POST' && pathname === '/logout') {
       const token = (req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
