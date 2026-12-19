@@ -28,7 +28,7 @@ Cek server hidup:
 
 ```bash
 curl http://localhost:3000/
-# {"ok":true,"app":"MyLovely","version":"0.1.0"}
+# {"ok":true,"app":"MyLovely","version":"0.2.0"}
 ```
 
 ## API
@@ -39,7 +39,7 @@ butuh header `Authorization: Bearer <token>`.
 | Method | Endpoint                    | Keterangan                                        |
 |--------|-----------------------------|---------------------------------------------------|
 | GET    | `/`                         | Health check                                      |
-| POST   | `/register`                 | Daftar `{username, password}` -> `{token, user}`  |
+| POST   | `/register`                 | Daftar `{username, password, displayName?}` -> `{token, user}` |
 | POST   | `/login`                    | Login `{username, password}` -> `{token, user}`   |
 | POST   | `/logout`                   | Hapus token yang sedang dipakai                   |
 | GET    | `/me`                       | Profil + lokasi terakhir saya                     |
@@ -50,10 +50,24 @@ butuh header `Authorization: Bearer <token>`.
 | POST   | `/groups/:id/leave`         | Keluar dari grup                                  |
 | POST   | `/location`                 | Kirim lokasi `{lat, lng, accuracy?, battery?, timestamp?}` |
 | POST   | `/sharing`                  | Nyalakan/matikan berbagi `{enabled: true/false}`  |
+| POST   | `/profile`                  | Ubah profil `{displayName?, avatar?}` (avatar: data URI/base64 JPEG/PNG/WebP maks 150 KB; `null` = hapus foto) |
+| GET    | `/history?date=YYYY-MM-DD`  | Riwayat perjalanan saya pada tanggal itu (hari Asia/Jakarta/WIB) |
+| GET    | `/groups/:id/history?userId=&date=` | Riwayat anggota grup (hanya sesama anggota) |
 
 Catatan privasi: kalau `sharing` mati, lokasi pengguna disembunyikan dari
 anggota grup lain (dikirim sebagai `null`), walaupun HP-nya masih
-mengirim update. Password disimpan sebagai hash scrypt, token login
+mengirim update; riwayatnya juga disembunyikan dari anggota lain.
+
+Profil & riwayat (v0.2.0): objek `user` dan anggota grup kini berisi
+`displayName` dan `avatar` (data URI foto profil atau `null`). Foto
+maks 150 KB setelah decode; karena ikut terkirim di daftar anggota,
+grup kecil tetap ringan, tapi jangan pakai foto raksasa. Setiap
+`POST /location` juga dicatat ke riwayat perjalanan dengan penipisan:
+titik yang <50 m dari titik terakhir dan <5 menit sejak titik terakhir
+dilewati. Riwayat disimpan maks **30 hari** dan **5000 titik/pengguna**
+(dipangkas saat menulis), jadi `data.json` tumbuh terbatas — kira-kira
+beberapa ratus KB per pengguna aktif. Batas hari riwayat memakai
+Asia/Jakarta (WIB, UTC+7). Password disimpan sebagai hash scrypt, token login
 disimpan sebagai hash SHA-256 — tidak ada password/token asli di disk.
 
 ### Contoh alur
@@ -126,15 +140,18 @@ Domain utama `skippertechno.com` tidak diganggu sama sekali.
 ## Keterbatasan MVP & langkah berikutnya
 
 - **Penyimpanan file JSON**: filesystem Altare bisa reset saat redeploy,
-  jadi akun/grup bisa hilang. Ini cukup untuk tes awal; langkah
-  berikutnya pindah ke **PostgreSQL** (Altare menyediakan, tinggal
-  attach ke app) sebelum dipakai beneran oleh teman-teman.
+  jadi akun/grup/foto/riwayat bisa hilang. Ini cukup untuk tes awal;
+  langkah berikutnya pindah ke **PostgreSQL** (Altare menyediakan,
+  tinggal attach ke app) sebelum dipakai beneran oleh teman-teman.
+  File juga ditulis ulang utuh tiap update lokasi — dengan riwayat
+  30 hari file membesar, makin terasa perlunya PostgreSQL.
 - Belum ada WebSocket/push: aplikasi Android nanti polling
   `GET /groups/:id/locations` berkala, atau kita tambah WebSocket.
 - Belum ada reset password, hapus akun, dan moderasi grup
   (kick anggota, ganti kode undangan).
 - Rate limit masih per IP di memori (300 request/menit, 30 percobaan
   login/register per menit).
-- Berikutnya: aplikasi Android native ringan (izin lokasi latar
-  belakang + foreground service hemat baterai, peta OpenStreetMap),
-  lalu PostgreSQL, lalu Play Store kalau sudah ramai.
+- Berikutnya: PostgreSQL, lalu Play Store kalau sudah ramai.
+  (Aplikasi Android-nya sudah jadi: foto profil di pin peta +
+  riwayat perjalanan sejak v0.2.0 — fitur itu butuh server ini
+  versi 0.2.0 ter-deploy dulu.)

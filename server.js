@@ -16,7 +16,11 @@ const path = require('node:path');
 
 const PORT = Number(process.env.PORT) || 3000;
 const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, 'data.json');
-const MAX_BODY = 16 * 1024; // 16 KB cukup untuk semua request API ini
+const MAX_BODY = 320 * 1024; // foto profil base64 maks ~150 KB -> ~200 KB teks
+const MAX_AVATAR_BYTES = 150 * 1024; // ukuran foto profil setelah decode
+const HISTORY_RETENTION_MS = 30 * 24 * 3600_000; // riwayat disimpan 30 hari
+const HISTORY_MAX_POINTS = 5000; // batas titik riwayat per pengguna
+const TZ_OFFSET_MS = 7 * 3600_000; // Asia/Jakarta (WIB, UTC+7) untuk batas hari
 
 // ---------- Penyimpanan (JSON file, atomic write) ----------
 let db = { users: {}, tokens: {}, groups: {} };
@@ -158,7 +162,96 @@ function makeInviteCode() {
 }
 
 function publicUser(user) {
-  return { id: user.id, username: user.username, sharing: user.sharing };
+  return {
+    id: user.id,
+    username: user.username,
+    displayName: user.displayName || user.username,
+    avatar: user.avatar || null,
+    sharing: user.sharing,
+  };
+}
+
+// ---------- Foto profil (avatar) ----------
+// Avatar diterima sebagai data URI ("data:image/jpeg;base64,...") atau
+// base64 mentah, divalidasi ukuran + magic bytes, disimpan sebagai data URI.
+function parseAvatar(input) {
+  if (typeof input !== 'string' || input.length === 0) return null;
+  let mime = null;
+  let b64 = input.trim();
+  const m = b64.match(/^data:(image\/(?:jpeg|png|webp));base64,(.+)$/s);
+  if (m) { mime = m[1]; b64 = m[2]; }
+  if (!/^[A-Za-z0-9+/=\s]+$/.test(b64)) return null;
+  let buf;
+  try { buf = Buffer.from(b64, 'base64'); } catch { return null; }
+  if (buf.length === 0 || buf.length > MAX_AVATAR_BYTES) return null;
+  // Cek magic bytes supaya yang disimpan benar-benar gambar.
+  let detected = null;
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) detected = 'image/jpeg';
+  else if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) detected = 'image/png';
+  else if (buf.length > 12 && buf.toString('ascii', 0, 4) === 'RIFF'
+      && buf.toString('ascii', 8, 12) === 'WEBP') detected = 'image/webp';
+  if (!detected) return null;
+  if (mime && mime !== detected) return null;
+  return 'data:' + detected + ';base64,' + buf.toString('base64');
+}
+
+// ---------- Riwayat perjalanan ----------
+function haversineMeters(lat1, lng1, lat2, lng2) {
+  const R = 6371000;
+  const dLat = (lat2 - lat1) * Math.PI / 180;
+  const dLng = (lng2 - lng1) * Math.PI / 180;
+  const a = Math.sin(dLat / 2) ** 2
+    + Math.cos(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180)
+    * Math.sin(dLng / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(a));
+}
+
+// Tambahkan titik ke riwayat dengan penipisan (thinning): titik yang
+// <50 m dari titik terakhir DAN <5 menit sejak titik terakhir dilewati,
+// supaya riwayat tidak membengkak saat diam. Retensi 30 hari / 5000 titik.
+function appendHistory(user, point) {
+  if (!Array.isArray(user.history)) user.history = [];
+  const last = user.history[user.history.length - 1];
+  const ts = point.timestamp;
+  if (last) {
+    const dist = haversineMeters(last.lat, last.lng, point.lat, point.lng);
+    if (dist < 50 && ts - last.timestamp < 5 * 60_000) return false;
+  }
+  user.history.push({
+    lat: point.lat, lng: point.lng,
+    accuracy: point.accuracy, battery: point.battery, timestamp: ts,
+  });
+  const cutoff = Date.now() - HISTORY_RETENTION_MS;
+  user.history = user.history.filter((pt) => pt.timestamp >= cutoff);
+  if (user.history.length > HISTORY_MAX_POINTS) {
+    user.history = user.history.slice(-HISTORY_MAX_POINTS);
+  }
+  return true;
+}
+
+// Rentang satu hari kalender Asia/Jakarta (WIB) untuk tanggal YYYY-MM-DD.
+function dayRangeWib(dateStr) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr || '');
+  if (!m) return null;
+  const startUtc = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])) - TZ_OFFSET_MS;
+  // Tolak tanggal tidak valid seperti 2026-02-31 (Date.UTC meluber ke bulan lain).
+  const check = new Date(startUtc + TZ_OFFSET_MS);
+  if (check.getUTCFullYear() !== Number(m[1])
+      || check.getUTCMonth() !== Number(m[2]) - 1
+      || check.getUTCDate() !== Number(m[3])) return null;
+  return { start: startUtc, end: startUtc + 24 * 3600_000 };
+}
+
+function todayWib() {
+  return new Date(Date.now() + TZ_OFFSET_MS).toISOString().slice(0, 10);
+}
+
+function historyForDate(user, dateStr) {
+  const range = dayRangeWib(dateStr);
+  if (!range) return null;
+  return (Array.isArray(user.history) ? user.history : [])
+    .filter((pt) => pt.timestamp >= range.start && pt.timestamp < range.end)
+    .sort((a, b) => a.timestamp - b.timestamp);
 }
 
 function memberView(user) {
@@ -166,6 +259,8 @@ function memberView(user) {
   return {
     id: user.id,
     username: user.username,
+    displayName: user.displayName || user.username,
+    avatar: user.avatar || null,
     sharing: user.sharing,
     location: user.sharing && user.location ? user.location : null,
   };
@@ -187,7 +282,7 @@ function groupView(group) {
 
 // ---------- Route handlers ----------
 async function handleRegister(req, res) {
-  const { username, password } = await readBody(req);
+  const { username, password, displayName } = await readBody(req);
   if (!isValidUsername(username)) {
     return fail(res, 400, 'Username harus 3-24 karakter (huruf, angka, titik, strip, underscore)');
   }
@@ -197,12 +292,17 @@ async function handleRegister(req, res) {
   if (findUserByUsername(username)) {
     return fail(res, 409, 'Username sudah dipakai, coba yang lain');
   }
+  const cleanDisplayName = typeof displayName === 'string'
+    ? displayName.trim().slice(0, 50) : '';
   const user = {
     id: crypto.randomUUID(),
     username,
+    displayName: cleanDisplayName || username,
+    avatar: null,
     passwordHash: hashPassword(password),
     sharing: true,
     location: null,
+    history: [],
     createdAt: Date.now(),
   };
   db.users[user.id] = user;
@@ -321,6 +421,7 @@ async function handlePostLocation(req, res, user) {
     timestamp: timestamp ?? Date.now(),
     updatedAt: Date.now(),
   };
+  appendHistory(user, user.location);
   saveDb();
   return sendJson(res, 200, { ok: true, sharing: user.sharing, location: user.location });
 }
@@ -336,6 +437,64 @@ async function handleSharing(req, res, user) {
     ok: true,
     sharing: user.sharing,
     message: enabled ? 'Berbagi lokasi dinyalakan' : 'Berbagi lokasi dimatikan, lokasimu disembunyikan',
+  });
+}
+
+async function handleProfile(req, res, user) {
+  const body = await readBody(req);
+  if (body.displayName !== undefined) {
+    if (typeof body.displayName !== 'string'
+        || body.displayName.trim().length < 1
+        || body.displayName.trim().length > 50) {
+      return fail(res, 400, 'Nama tampilan harus 1-50 karakter');
+    }
+    user.displayName = body.displayName.trim();
+  }
+  if (body.avatar !== undefined) {
+    if (body.avatar === null) {
+      user.avatar = null;
+    } else {
+      const avatar = parseAvatar(body.avatar);
+      if (!avatar) {
+        return fail(res, 400, 'Foto profil harus gambar JPEG/PNG/WebP maks 150 KB');
+      }
+      user.avatar = avatar;
+    }
+  }
+  saveDb();
+  return sendJson(res, 200, { user: publicUser(user) });
+}
+
+function handleMyHistory(req, res, user, url) {
+  const date = url.searchParams.get('date') || todayWib();
+  const points = historyForDate(user, date);
+  if (points === null) return fail(res, 400, 'Tanggal harus format YYYY-MM-DD');
+  return sendJson(res, 200, { date, userId: user.id, points });
+}
+
+function handleGroupHistory(req, res, user, groupId, url) {
+  const group = db.groups[groupId];
+  if (!group) return fail(res, 404, 'Grup tidak ditemukan');
+  if (!group.memberIds.includes(user.id)) {
+    return fail(res, 403, 'Kamu bukan anggota grup ini');
+  }
+  const targetId = url.searchParams.get('userId') || user.id;
+  if (!group.memberIds.includes(targetId)) {
+    return fail(res, 404, 'Pengguna itu bukan anggota grup ini');
+  }
+  const target = db.users[targetId];
+  if (!target) return fail(res, 404, 'Pengguna tidak ditemukan');
+  const date = url.searchParams.get('date') || todayWib();
+  const points = historyForDate(target, date);
+  if (points === null) return fail(res, 400, 'Tanggal harus format YYYY-MM-DD');
+  // Hormati sharing mati untuk orang lain: riwayatnya disembunyikan.
+  const visible = target.id === user.id || target.sharing;
+  return sendJson(res, 200, {
+    date,
+    userId: target.id,
+    username: target.username,
+    displayName: target.displayName || target.username,
+    points: visible ? points : [],
   });
 }
 
@@ -355,7 +514,7 @@ const server = http.createServer(async (req, res) => {
 
     // Endpoint publik
     if (method === 'GET' && pathname === '/') {
-      return sendJson(res, 200, { ok: true, app: 'MyLovely', version: '0.1.0' });
+      return sendJson(res, 200, { ok: true, app: 'MyLovely', version: '0.2.0' });
     }
     if (method === 'POST' && pathname === '/register') return await handleRegister(req, res);
     if (method === 'POST' && pathname === '/login') return await handleLogin(req, res);
@@ -378,10 +537,16 @@ const server = http.createServer(async (req, res) => {
     if (method === 'GET' && pathname === '/groups') return handleMyGroups(req, res, user);
     if (method === 'POST' && pathname === '/location') return await handlePostLocation(req, res, user);
     if (method === 'POST' && pathname === '/sharing') return await handleSharing(req, res, user);
+    if (method === 'POST' && pathname === '/profile') return await handleProfile(req, res, user);
+    if (method === 'GET' && pathname === '/history') return handleMyHistory(req, res, user, url);
 
     const locationsMatch = pathname.match(/^\/groups\/([^/]+)\/locations$/);
     if (method === 'GET' && locationsMatch) {
       return handleGroupLocations(req, res, user, locationsMatch[1]);
+    }
+    const historyMatch = pathname.match(/^\/groups\/([^/]+)\/history$/);
+    if (method === 'GET' && historyMatch) {
+      return handleGroupHistory(req, res, user, historyMatch[1], url);
     }
     const leaveMatch = pathname.match(/^\/groups\/([^/]+)\/leave$/);
     if (method === 'POST' && leaveMatch) {
