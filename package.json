@@ -1,0 +1,1 @@
+{"description":"Server backend MyLovely - aplikasi lokasi teman yang ringan","engines":{"node":">=18"},"main":"server.js","name":"mylovely-server","private":true,"scripts":{"start":"node server.js"},"version":"0.1.0"}
